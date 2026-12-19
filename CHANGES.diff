@@ -1,0 +1,432 @@
+--- original/core.lua
++++ modified/core.lua
+@@ -10,7 +10,7 @@
+ --    accelerates and stores that per car.
+ -- ═══════════════════════════════════════════════════════════════════════════
+ 
+-local cfg = ac.storage({ showSettings = false, showGear = false, gripAdj = 1.0, brakeAdj = 1.0, ahead = 450, width = 1.2, blockSize = 0.7, alpha75 = 0.75, bright = 3.0, rise = true, enabled = true, bar = true })
++local cfg = ac.storage({ showSettings = false, showGear = false, gripAdj = 1.0, brakeAdj = 1.0, ahead = 450, width = 1.2, blockSize = 0.7, alpha75 = 0.75, bright = 3.0, rise = true, enabled = true, bar = true, showTimer = true, preset = 1, contrast = 1.0 })
+ 
+ -- Neutral starting values (roughly a GT car) – replaced by measured values after calibration
+ local CAR = { mass = 1250, ClA = 2.4, CdA = 0.9, mu = 1.35, power = 400000 * 0.9, driveShare = 0.58 }
+@@ -19,6 +19,7 @@
+ local pts, n, ds, cum, len = {}, 0, {}, {}, 0
+ local nx, nz, curv, vlim = {}, {}, {}, {}
+ local status, dirty, lapEst = 'Loading track …', true, 0
++local profileReady = false   -- a profile has been computed at least once
+ local idx, lastFull, fullT = 1, -1, 0
+ local info = { target = 0, you = 0, brakeIn = -1 }
+ local clock = 0
+@@ -283,15 +284,16 @@
+   end
+   lapEst = t
+   dirty = false
++  profileReady = true
+ end
+ 
+-local mAcc, prevVel, holdB, holdL, holdA, calChanged, calT = nil, nil, 0, 0, 0, false, 0
++local mAcc, prevVel, havePrev, holdB, holdL, holdA, calChanged, calT = nil, nil, false, 0, 0, 0, false, 0
+ local evPeak, evLive = {}, false
+ local function measure(car, dt)
+   if dt <= 0 or dt > 0.1 then return end
+   local vel = car.velocity
+   if not vel then return end
+-  if prevVel then
++  if havePrev then
+     local ax, ay, az = (vel.x - prevVel.x) / dt, (vel.y - prevVel.y) / dt, (vel.z - prevVel.z) / dt
+     if not mAcc then mAcc = { ax, ay, az } end
+     local k = math.min(1, dt / 0.15)
+@@ -299,7 +301,9 @@
+     mAcc[2] = mAcc[2] + (ay - mAcc[2]) * k
+     mAcc[3] = mAcc[3] + (az - mAcc[3]) * k
+   end
+-  prevVel = vec3(vel.x, vel.y, vel.z)
++  prevVel = prevVel or vec3()
++  prevVel:set(vel.x, vel.y, vel.z)
++  havePrev = true
+   if not mAcc then return end
+   local f = car.look
+   local u = car.up or vec3(0, 1, 0)
+@@ -369,6 +373,13 @@
+ refit()
+ 
+ local zone = {}
++local zoneK = 1
++local zoneS = {}          -- zone values smoothed over time, so markers don't flicker between colours
++local simState = ac.getSim()
++-- Calibration is written to disk at most every 15 s instead of every 2 s
++local SAVE_EVERY = 15
++local saveT, savePending = SAVE_EVERY, false
++pcall(function() ac.onRelease(function() if savePending then calSave() end end) end)
+ 
+ function script.update(dt)
+   clock = clock + dt
+@@ -376,14 +387,16 @@
+   if dirty then computeProfile() end
+   local car = ac.getCar(0)
+   if not car then return end
+-  pcall(function() camPos = ac.getSim().cameraPosition end)
++  camPos = simState and simState.cameraPosition
+   if not camPos then camPos = car.position end
+   pcall(measure, car, dt)
+   calT = calT + dt
+   if calChanged and calT > 2 then
+     calT, calChanged = 0, false
+-    refit(); dirty = true; calSave()
++    refit(); computeProfile(); savePending = true
+   end
++  saveT = saveT + dt
++  if savePending and saveT > SAVE_EVERY then saveT, savePending = 0, false; calSave() end
+   fullT = fullT + dt
+   local full = fullT > 2 or lastFull < 0
+   local i, d = nearest(car.position, full)
+@@ -397,7 +410,9 @@
+     carAbs = cum[idx] + math.max(-1, math.min(1, tt)) * ds[idx]
+   end
+   -- predicted lap: time so far scaled by how you compare with the theoretical pace
+-  do
++  if not cfg.showTimer then
++    lap.prevAbs, lap.pred, lap.prevPred, lap.trend = -1, -1, -1, 0
++  else
+     local th = (tcum[idx] or 0)
+     local jump = lap.prevAbs >= 0 and math.abs(carAbs - lap.prevAbs) or 0
+     if lap.prevAbs >= 0 and lap.prevAbs > len * 0.8 and carAbs < len * 0.2 then
+@@ -421,6 +436,7 @@
+     end
+     lap.prevPred = lap.pred
+   end
++  zoneK = math.min(1, dt / 0.12)
+   local v = car.speedKmh / 3.6
+   info.you, info.target, info.brakeIn = v, vlim[idx], -1
+   local s, j = 0, idx
+@@ -447,6 +463,8 @@
+     end
+     if p < 0 and info.brakeIn < 0 then info.brakeIn = s end
+     zone[j] = p
++    local old = zoneS[j]
++    zoneS[j] = old and (old + (p - old) * zoneK) or p
+     s = s + ds[j]
+     j = k
+   end
+@@ -478,34 +496,20 @@
+   return v or pts[i][2]
+ end
+ 
+-local function curve(j, t)
+-  local a, b, c, d = pts[at(j - 1)], pts[j], pts[at(j + 1)], pts[at(j + 2)]
+-  local t2, t3 = t * t, t * t * t
+-  local function f(i)
+-    return 0.5 * ((2 * b[i]) + (-a[i] + c[i]) * t + (2 * a[i] - 5 * b[i] + 4 * c[i] - d[i]) * t2 + (-a[i] + 3 * b[i] - 3 * c[i] + d[i]) * t3)
+-  end
+-  local function df(i)
+-    return 0.5 * ((-a[i] + c[i]) + 2 * (2 * a[i] - 5 * b[i] + 4 * c[i] - d[i]) * t + 3 * (-a[i] + 3 * b[i] - 3 * c[i] + d[i]) * t2)
+-  end
+-  local tx, tz = df(1), df(3)
+-  local l = math.max(1e-4, math.sqrt(tx * tx + tz * tz))
+-  local k = at(j + 1)
+-  local y = ground(j) * (1 - t) + ground(k) * t
+-  return f(1), y, f(3), tx / l, tz / l
+-end
+-
+--- straight sides, flat. ang = 0: lies flat; ang > 0: front edge lifts slightly.
+-local function shade(c, k, a)
+-  local b = k * (cfg.bright or 1.8)
+-  return rgbm(c.r * b, c.g * b, c.b * b, a)
+-end
+-
+ local ringCache = {}
+-local function outline(len, halfW)
+-  local key = string.format('%.2f_%.2f', len, halfW)
++local function outline(len, halfW, sharp)
++  local key = string.format('%.2f_%.2f_%s', len, halfW, sharp and 's' or 'r')
+   if ringCache[key] then return ringCache[key] end
+   local fw = halfW * 0.65
+   local corners = { { 0, -halfW }, { 0, halfW }, { len, fw }, { len, -fw } }
++  if sharp then
++    -- same shape without rounded corners, for markers far away
++    local ring = {}
++    for c = 1, 4 do ring[c] = corners[c] end
++    ring.cu, ring.cv = (len + len) / 4, 0
++    ringCache[key] = ring
++    return ring
++  end
+   local r = math.min(0.18, halfW * 0.4)
+   local ring = {}
+   for c = 1, 4 do
+@@ -531,73 +535,128 @@
+   return ring
+ end
+ 
+-local function block(P, len, halfW, h, ang, col, alpha)
+-  ang = ang + (P[6] or 0)
+-  local x, y, z, tx, tz = P[1], P[2], P[3], P[4], P[5]
++-- Catmull-Rom position and slope, without creating closures
++local function crPos(a, b, c, d, t, t2, t3)
++  return 0.5 * ((2 * b) + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3)
++end
++local function crDer(a, b, c, d, t, t2)
++  return 0.5 * ((-a + c) + 2 * (2 * a - 5 * b + 4 * c - d) * t + 3 * (-a + 3 * b - 3 * c + d) * t2)
++end
++local function curve(j, t)
++  local a, b, c, d = pts[at(j - 1)], pts[j], pts[at(j + 1)], pts[at(j + 2)]
++  local t2, t3 = t * t, t * t * t
++  local tx, tz = crDer(a[1], b[1], c[1], d[1], t, t2), crDer(a[3], b[3], c[3], d[3], t, t2)
++  local l = math.max(1e-4, math.sqrt(tx * tx + tz * tz))
++  local y = ground(j) * (1 - t) + ground(at(j + 1)) * t
++  return crPos(a[1], b[1], c[1], d[1], t, t2, t3), y, crPos(a[3], b[3], c[3], d[3], t, t2, t3), tx / l, tz / l
++end
++
++-- ── Colours ──
++-- each preset: coast / at the limit, brake, throttle
++local PRESETS = {
++  { name = 'Classic',      coast = { 0.90, 0.82, 0.56 }, brake = { 0.76, 0.30, 0.27 }, gas = { 0.36, 0.60, 0.40 } },
++  { name = 'Classic Blue', coast = { 0.90, 0.82, 0.56 }, brake = { 0.76, 0.30, 0.27 }, gas = { 0.30, 0.46, 0.78 } },
++  { name = 'Vivid',        coast = { 1.00, 0.82, 0.10 }, brake = { 1.00, 0.10, 0.06 }, gas = { 0.10, 0.85, 0.30 } },
++  { name = 'Colour-blind', coast = { 0.92, 0.92, 0.92 }, brake = { 1.00, 0.50, 0.00 }, gas = { 0.15, 0.50, 1.00 } },
++  { name = 'Monochrome',   coast = { 0.60, 0.60, 0.60 }, brake = { 1.00, 1.00, 1.00 }, gas = { 0.22, 0.22, 0.22 } },
++}
++
++local cR, cG, cB = 0, 0, 0
++local function contrast(x)
++  return math.max(0, math.min(1, 0.5 + (x - 0.5) * (cfg.contrast or 1)))
++end
++-- sets cR, cG, cB for pedal value p
++local function tileColor(p)
++  local P = PRESETS[cfg.preset] or PRESETS[1]
++  local A, B, t
++  if p < 0 then A, B, t = P.coast, P.brake, math.min(1, -p * 1.8)
++  else A, B, t = P.coast, P.gas, math.min(1, p) end
++  cR = contrast(lerp(A[1], B[1], t))
++  cG = contrast(lerp(A[2], B[2], t))
++  cB = contrast(lerp(A[3], B[3], t))
++end
++
++-- ── Markers ──
++-- Everything is reused from frame to frame, so drawing creates no garbage.
++local O, Fd, Wd, U, CT = vec3(), vec3(), vec3(), vec3(), vec3()
++local colTop, colFront, colBack = rgbm(), rgbm(), rgbm()
++local VB, VT = {}, {}
++local function vb(i) local v = VB[i]; if not v then v = vec3(); VB[i] = v end return v end
++local function vt(i) local v = VT[i]; if not v then v = vec3(); VT[i] = v end return v end
++
++local function setShade(c, k, a)
++  local m = k * (cfg.bright or 1.8)
++  c.r, c.g, c.b, c.mult = cR * m, cG * m, cB * m, a
++end
++
++-- lod 0: rounded corners, 1: sharp corners (the rounding is too small to see far away)
++local function block(x, y, z, tx, tz, sl, len, halfW, h, ang, alpha, lod)
++  ang = ang + sl
+   local ca, sa = math.cos(ang), math.sin(ang)
+-  local Fd = vec3(tx * ca, sa, tz * ca)
+-  local Wd = vec3(-tz, 0, tx)
+-  local U = vec3(-tx * sa * h, ca * h, -tz * sa * h)
+-  local sl = P[6] or 0
+-  local o = vec3(x - tx * len * 0.5, y - math.sin(sl) * len * 0.5, z - tz * len * 0.5)
+-  local ring = outline(len, halfW)
++  Fd:set(tx * ca, sa, tz * ca)
++  Wd:set(-tz, 0, tx)
++  U:set(-tx * sa * h, ca * h, -tz * sa * h)
++  O:set(x - tx * len * 0.5, y - math.sin(sl) * len * 0.5, z - tz * len * 0.5)
++  setShade(colTop, 1.0, alpha)
++
++  local ring = outline(len, halfW, lod == 1)
+   local nR = #ring
+-  local bot, top = {}, {}
+   for i = 1, nR do
+     local q = ring[i]
+-    bot[i] = o + Fd * q[1] + Wd * q[2]
+-    top[i] = bot[i] + U
++    local bx = O.x + Fd.x * q[1] + Wd.x * q[2]
++    local by = O.y + Fd.y * q[1]
++    local bz = O.z + Fd.z * q[1] + Wd.z * q[2]
++    vb(i):set(bx, by, bz)
++    vt(i):set(bx + U.x, by + U.y, bz + U.z)
+   end
+-  local center = o + Fd * ring.cu + Wd * ring.cv + U
+-  for pass = 1, 2 do
+-    for i = 1, nR do
+-      local k = i % nR + 1
+-      local mid = (bot[i] + bot[k]) * 0.5
+-      local out = mid - (o + Fd * ring.cu + Wd * ring.cv)
+-      local toCam = camPos - mid
+-      local facing = (out.x * toCam.x + out.z * toCam.z) > 0
+-      if (pass == 1 and not facing) or (pass == 2 and facing) then
+-        local bright = facing and 0.82 or 0.68
+-        render.quad(bot[i], bot[k], top[k], top[i], shade(col, bright, alpha))
++  local cx = O.x + Fd.x * ring.cu + Wd.x * ring.cv
++  local cz = O.z + Fd.z * ring.cu + Wd.z * ring.cv
++
++  do
++    setShade(colFront, 0.82, alpha)
++    setShade(colBack, 0.68, alpha)
++    for pass = 1, 2 do
++      for i = 1, nR do
++        local k = i % nR + 1
++        local bi, bk = VB[i], VB[k]
++        local mx, mz = (bi.x + bk.x) * 0.5, (bi.z + bk.z) * 0.5
++        local facing = ((mx - cx) * (camPos.x - mx) + (mz - cz) * (camPos.z - mz)) > 0
++        if (pass == 1) ~= facing then
++          render.quad(bi, bk, VT[k], VT[i], facing and colFront or colBack)
++        end
+       end
+     end
+   end
+-  local tc = shade(col, 1.0, alpha)
+-  for i = 1, nR do
+-    local k = i % nR + 1
+-    render.quad(center, top[i], top[k], top[k], tc)
+-  end
+-end
+ 
+-local function tileColor(p, alpha)
+-  if p < 0 then
+-    local t = math.min(1, -p * 1.8)
+-    return rgbm(lerp(0.90, 0.76, t), lerp(0.82, 0.30, t), lerp(0.56, 0.27, t), alpha)   -- gedecktes, tiefes Rot
++  -- top face as a fan, two triangles per quad
++  CT:set(cx + U.x, O.y + Fd.y * ring.cu + U.y, cz + U.z)
++  for i = 1, nR, 2 do
++    render.quad(CT, VT[i], VT[i % nR + 1], VT[(i + 1) % nR + 1], colTop)
+   end
+-  local t = math.min(1, p)
+-  return rgbm(lerp(0.90, 0.36, t), lerp(0.82, 0.60, t), lerp(0.56, 0.40, t), alpha)
+ end
+ 
+ local SUB = 4
+ local TILE_LEN, TILE_GAP, TILE_H = 1.3, 2.4, 0.16
++local LOD_ROUND = 50   -- metres: rounded corners up to here
++-- per-frame tile list, stored in reused arrays
++local TX, TY, TZ, TTX, TTZ, TSL, THG, TLF, TP, TA, TLOD = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+ function script.Draw3D(dt)
+-  if not cfg.enabled or n < 20 or dirty then return end
+-  pcall(function()
+-    render.setBlendMode(render.BlendMode.AlphaBlend)
+-    render.setDepthMode(render.DepthMode.ReadOnlyLessEqual)
+-  end)
+-  pcall(function() render.setCullMode(render.CullMode.None) end)
++  if not cfg.enabled or n < 20 or not profileReady or not camPos then return end
++  render.setBlendMode(render.BlendMode.AlphaBlend)
++  render.setDepthMode(render.DepthMode.ReadOnlyLessEqual)
++  render.setCullMode(render.CullMode.None)
+   local hw = cfg.blockSize * 0.5
+   local ahead = cfg.ahead
+   local period = TILE_LEN + TILE_GAP
+   local s, j = 0, idx
+   local wrapAdd = 0
+   local lastSlot = math.floor((carAbs + 1) / period)
+-  local list = {}
++  local count = 0
++  local Z = zoneS
+   while s < ahead do
+     local k = at(j + 1)
+     local p0, p1 = 0, 0
+-    for q = -2, 2 do p0 = p0 + (zone[at(j + q)] or 1); p1 = p1 + (zone[at(k + q)] or 1) end
++    for q = -2, 2 do p0 = p0 + (Z[at(j + q)] or 1); p1 = p1 + (Z[at(k + q)] or 1) end
+     p0, p1 = p0 / 5, p1 / 5
+     for sub = 1, SUB do
+       local t = sub / SUB
+@@ -612,26 +671,33 @@
+         local nf = math.max(0, math.min(1, (ss - 3) / 9))
+         nf = nf * nf * (3 - 2 * nf)
+         local fade = nf * (1 - math.max(0, (ss - ahead * 0.65) / (ahead * 0.35)))
+-        local up = math.max(0, math.min(1, (-p - 0.05) / 0.5))
+-        up = up * up * (3 - 2 * up)
+-        local hgt = 0.025 + 0.025 * math.max(0, math.min(1, (1 - p) / 1.5))
+-        local near = math.max(0, math.min(1, (70 - ss) / 45))
+-        near = near * near * (3 - 2 * near)
+-        hgt = 0.025 + (hgt - 0.025) * near
+-        local slope = math.atan((ground(k) - ground(j)) / math.max(0.5, ds[j]))
+-        local lift = cfg.rise and (up * near * math.rad(28)) or 0
+-        if not cfg.rise then hgt = 0.025 end
+-        list[#list + 1] = { { x, y + 0.008 + ss * 0.0003, z, tx, tz, slope },
+-           hgt, lift, tileColor(p, 1), cfg.alpha75 * fade }
++        if fade > 0.005 then
++          local up = math.max(0, math.min(1, (-p - 0.05) / 0.5))
++          up = up * up * (3 - 2 * up)
++          local hgt = 0.025 + 0.025 * math.max(0, math.min(1, (1 - p) / 1.5))
++          local near = math.max(0, math.min(1, (70 - ss) / 45))
++          near = near * near * (3 - 2 * near)
++          hgt = 0.025 + (hgt - 0.025) * near
++          local lift = cfg.rise and (up * near * math.rad(28)) or 0
++          if not cfg.rise then hgt = 0.025 end
++          count = count + 1
++          -- a little higher with distance, so the road can't poke through (TAA shimmer)
++          TX[count], TY[count], TZ[count] = x, y + 0.015 + ss * 0.0005, z
++          TTX[count], TTZ[count] = tx, tz
++          TSL[count] = math.atan((ground(k) - ground(j)) / math.max(0.5, ds[j]))
++          THG[count], TLF[count], TP[count] = hgt, lift, p
++          TA[count] = cfg.alpha75 * fade
++          TLOD[count] = (ss < LOD_ROUND or lift > 0) and 0 or 1
++        end
+       end
+     end
+     s = s + ds[j]
+     if k == 1 then wrapAdd = wrapAdd + len end
+     j = k
+   end
+-  for q = #list, 1, -1 do
+-    local b = list[q]
+-    block(b[1], TILE_LEN, hw, b[2], b[3], b[4], b[5])
++  for q = count, 1, -1 do
++    tileColor(TP[q])
++    block(TX[q], TY[q], TZ[q], TTX[q], TTZ[q], TSL[q], TILE_LEN, hw, THG[q], TLF[q], TA[q], TLOD[q])
+   end
+ end
+ 
+@@ -730,6 +796,7 @@
+   return pressed
+ end
+ 
++local shownT, shownPred = 1, -1
+ function script.windowMain(dt)
+   if n < 20 then
+     label(status, 13, C_DIM)
+@@ -737,9 +804,20 @@
+   end
+   local top, w = cursor(), width()
+ 
++  if not cfg.showTimer then
++    -- compact header without the lap timer
++    label('Racing line', 14, C_TXT)
++    local nc0, nv0 = pushStyle()
++    if gearButton(top.x + w - 24, top.y) then cfg.showGear = not cfg.showGear; if not cfg.showGear then cfg.showSettings = false end end
++    popStyle(nc0, nv0)
++    setCursor(vec2(top.x, top.y + 26))
++  else
++  -- the shown time refreshes 5 times a second instead of every frame
++  shownT = shownT + dt
++  if shownT > 0.2 or (shownPred > 0) ~= (lap.pred > 0) then shownT, shownPred = 0, lap.pred end
+   -- predicted lap with trend marker
+-  local txt = fmtLap(lap.pred)
+-  boldLabel(txt, 30, lap.pred > 0 and C_TXT or C_DIM)
++  local txt = fmtLap(shownPred)
++  boldLabel(txt, 30, shownPred > 0 and C_TXT or C_DIM)
+   local after = cursor()
+   local tw = boldWidth(txt, 30)
+   local mx, my = top.x + tw + 12, top.y + 22
+@@ -759,6 +837,7 @@
+   popStyle(nc0, nv0)
+   setCursor(after)
+   label('Best possible  ' .. fmtLap(lapEst), 12, C_DIM)
++  end
+ 
+   -- calibration: one thin bar, only while it is not finished
+   local nB, hB = calCount(cal.bb)
+@@ -814,6 +893,17 @@
+       pcall(function() ui.setNextItemWidth(width()) end)
+       v, ch = ui.slider('##bright', cfg.bright, 0.6, 10.0, 'Brightness: %.1f')
+       if ch then cfg.bright = v end
++      pcall(function() ui.setNextItemWidth(width()) end)
++      v, ch = ui.slider('##contrast', cfg.contrast, 0.5, 2.0, 'Contrast: %.2f')
++      if ch then cfg.contrast = v end
++      local current = (PRESETS[cfg.preset] or PRESETS[1]).name
++      pcall(function() ui.setNextItemWidth(width()) end)
++      ui.combo('##preset', 'Colours: ' .. current, function()
++        for pi, pr in ipairs(PRESETS) do
++          if ui.selectable(pr.name, pi == cfg.preset) then cfg.preset = pi end
++        end
++      end)
++      if ui.checkbox('Show lap timer', cfg.showTimer) then cfg.showTimer = not cfg.showTimer end
+       if ui.checkbox('Show line', cfg.enabled) then cfg.enabled = not cfg.enabled end
+       if ui.checkbox('Raise markers in braking zones', cfg.rise) then cfg.rise = not cfg.rise end
+       gap(2)
