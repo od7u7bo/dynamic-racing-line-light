@@ -1,6 +1,6 @@
 # Dynamic Racing Line – lightweight edit
 
-A modified version of **Dynamic Racing Line** by **[sidepunch_976](https://www.overtake.gg/members/sidepunch_976.6299548/)**, a CSP Lua app for Assetto Corsa that draws a racing line with brake, coast and throttle markers calculated live for your speed.
+A modified version of **Dynamic Racing Line** by **[sidepunch_976](https://www.overtake.gg/downloads/dynamic-racing-line.89948/)**, a CSP Lua app for Assetto Corsa that draws a racing line with brake, coast and throttle markers calculated live for your speed.
 
 All credit for the app and its racing line calculation goes to sidepunch_976. This version only changes how the markers are drawn, and adds a few display options.
 
